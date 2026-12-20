@@ -19,7 +19,11 @@ const endOfMonth = (s) => {
   const d = parse(s);
   return fmt(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)));
 };
-const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && fmt(parse(s)) === s;
+const isDate = (s) => {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const parsed = parse(s);
+  return Number.isFinite(parsed.getTime()) && fmt(parsed) === s;
+};
 const isTime = (s) => typeof s === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s);
 const fmtRu = (s) => { const [y, m, d] = s.split('-'); return `${d}.${m}.${y}`; };
 

@@ -136,3 +136,71 @@ describe('аналитика и рекомендации', () => {
     expect(csv.text).toMatch(/Python-1/);
   });
 });
+
+describe('согласованность расписания', () => {
+  test('некорректная календарная дата получает понятный ответ 400', async () => {
+    const { app } = setup();
+    const { agent } = await login(app, 'admin', 'admin123');
+    const r = await agent.post('/api/calendar').send({ day: '2027-99-99', title: 'Пробный день' });
+    expect(r.status).toBe(400);
+    expect(r.body.error).toMatch(/Дата/);
+  });
+
+  test('согласованные настройки записываются вместе, а неверные не сохраняются частично', async () => {
+    const { app } = setup();
+    const { agent } = await login(app, 'admin', 'admin123');
+    const before = (await agent.get('/api/settings')).body;
+    expect((await agent.put('/api/settings').send({ risk_threshold: 85, day_start: '20:00' })).status).toBe(400);
+    expect((await agent.put('/api/settings').send({ year_start: '2027-01-01' })).status).toBe(400);
+    expect((await agent.get('/api/settings')).body).toEqual(before);
+    expect((await agent.put('/api/settings').send({ day_start: '20:00', day_end: '22:00' })).status).toBe(200);
+  });
+
+  test('отменённое занятие нельзя вернуть в занятый слот', async () => {
+    const { app, db, ids } = setup();
+    const { agent } = await login(app, 'admin', 'admin123');
+    const data = { group_id: ids.g, teacher_id: ids.t2, room_id: ids.r1, lesson_date: '2027-03-11', start_time: '10:00', hours: 2 };
+    const created = await agent.post('/api/lessons').send(data);
+    expect(created.status).toBe(200);
+    const id = created.body.id;
+    expect((await agent.post('/api/lessons/' + id + '/mark').send({ status: 'cancelled' })).status).toBe(200);
+    const overlapping = await agent.post('/api/lessons').send(data);
+    expect(overlapping.status).toBe(200);
+    expect((await agent.post('/api/lessons/' + id + '/mark').send({ status: 'planned' })).status).toBe(409);
+    expect(db.prepare('SELECT status FROM lessons WHERE id = ?').get(id).status).toBe('cancelled');
+    expect((await agent.delete('/api/lessons/' + overlapping.body.id)).status).toBe(200);
+    expect((await agent.post('/api/lessons/' + id + '/mark').send({ status: 'planned' })).status).toBe(200);
+  });
+
+  test('редактирование проверяет фактического педагога и сохраняет признак компенсации', async () => {
+    const { app, db, ids } = setup();
+    const { agent } = await login(app, 'admin', 'admin123');
+    const lesson = db.prepare("SELECT id FROM lessons WHERE lesson_date = '2027-01-06'").get();
+    db.prepare('UPDATE lessons SET substitute_id = ? WHERE id = ?').run(ids.t2, lesson.id);
+    const r = await agent.put('/api/lessons/' + lesson.id).send({ start_time: '10:00', is_compensation: true });
+    expect(r.status).toBe(200);
+    expect(db.prepare('SELECT start_time, is_compensation, substitute_id FROM lessons WHERE id = ?').get(lesson.id))
+      .toEqual({ start_time: '10:00', is_compensation: 1, substitute_id: ids.t2 });
+    const g2 = db.prepare("INSERT INTO groups(name, program_id) VALUES ('Python-2', ?)").run(ids.prog).lastInsertRowid;
+    db.prepare("INSERT INTO lessons(group_id, teacher_id, lesson_date, start_time, hours, status) VALUES (?, ?, '2027-03-11', '10:00', 2, 'planned')").run(g2, ids.t2);
+    expect((await agent.put('/api/lessons/' + lesson.id).send({ lesson_date: '2027-03-11' })).status).toBe(409);
+    expect((await agent.put('/api/lessons/' + lesson.id).send({ teacher_id: ids.t3 })).status).toBe(200);
+    expect(db.prepare('SELECT teacher_id, substitute_id FROM lessons WHERE id = ?').get(lesson.id))
+      .toEqual({ teacher_id: ids.t3, substitute_id: null });
+  });
+
+  test('повторная генерация после переноса не добавляет часы сверх плана', async () => {
+    const { app, db, ids } = setup();
+    const { agent } = await login(app, 'admin', 'admin123');
+    const existing = db.prepare("SELECT id FROM lessons WHERE lesson_date = '2027-01-06'").get();
+    db.prepare("UPDATE lessons SET status = 'moved' WHERE id = ?").run(existing.id);
+    db.prepare("INSERT INTO lessons(group_id, teacher_id, lesson_date, start_time, hours, status, is_compensation) VALUES (?, ?, '2027-01-07', '10:00', 2, 'planned', 1)").run(ids.g, ids.t2);
+    const r = await agent.post('/api/lessons/generate').send({
+      group_id: ids.g, teacher_id: ids.t2, weekdays: [4], start_time: '12:00', hours: 2,
+      date_from: '2027-04-01', date_to: '2027-04-01',
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.created).toBe(0);
+    expect(r.body.plan_reached).toBe(true);
+  });
+});

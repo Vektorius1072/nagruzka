@@ -41,36 +41,34 @@ function describe(ctx, it) {
 /** Проверка одного варианта-элемента на конфликты в текущей занятости. */
 function checkItem(ctx, occ, it, fromDate) {
   const probs = [];
-  if (it.type === 'substitute') {
-    const prog = ctx.groupById[it.group_id].program_id;
-    if (!(ctx.admissions[it.teacher_id] && ctx.admissions[it.teacher_id].has(prog))) probs.push('педагог не допущен к программе');
-    if (C.isAbsent(ctx, it.teacher_id, it.date)) probs.push('педагог отсутствует');
-    const probe = { date: it.date, start: D.toMin(it.start_time), hours: it.hours, teacher: it.teacher_id, group: -1, room: null };
-    // группа в этом слоте уже «занята» отменяемым занятием, поэтому группу не проверяем
-    probs.push(...C.conflictsFor(ctx, occ, probe).filter((x) => !x.includes('группы') && !x.includes('лимит')));
-  } else {
-    if (!isWorkingDay(ctx, it.date)) probs.push('нерабочий день');
-    if (C.isAbsent(ctx, it.teacher_id, it.date)) probs.push('педагог отсутствует');
-    probs.push(...C.conflictsFor(ctx, occ, {
-      date: it.date, start: D.toMin(it.start_time), hours: it.hours, teacher: it.teacher_id, group: it.group_id, room: it.room_id,
-    }));
-  }
+  const group = ctx.groupById[it.group_id];
+  const teacher = ctx.teacherById[it.teacher_id];
+  if (!group || !teacher || (it.room_id && !ctx.roomById[it.room_id])) return ['группа, педагог или кабинет больше не доступны'];
+  if (!ctx.admissions[teacher.id]?.has(group.program_id)) probs.push('педагог не допущен к программе');
+  if (!isWorkingDay(ctx, it.date)) probs.push('нерабочий день');
+  if (C.isAbsent(ctx, teacher.id, it.date)) probs.push('педагог отсутствует');
   if (it.date < fromDate) probs.push('дата в прошлом');
-  const week = C.weekHours(occ, it.teacher_id, it.date);
-  const maxH = ctx.teacherById[it.teacher_id].max_hours_week;
-  if (week + it.hours > maxH) probs.push('превышена недельная нагрузка педагога');
+  const start = D.toMin(it.start_time);
+  if (start < D.toMin(ctx.settings.day_start) || start + D.lessonMinutes(it.hours) > D.toMin(ctx.settings.day_end)) {
+    probs.push('занятие за пределами рабочего дня');
+  }
+  probs.push(...C.conflictsFor(ctx, occ, {
+    date: it.date, start, hours: it.hours, teacher: teacher.id, group: group.id, room: it.room_id,
+  }));
+  if (C.weekHours(occ, teacher.id, it.date) + it.hours > teacher.max_hours_week) {
+    probs.push('превышена недельная нагрузка педагога');
+  }
   return [...new Set(probs)];
 }
 
 /** Конструктор элементов-кандидатов. */
 function trySubstitute(ctx, occ, l, group) {
-  const prog = group.program_id;
   let best = null;
   for (const t of ctx.teachers) {
-    if (t.id === l.teacher_id) continue;
+    if (t.id === C.effTeacher(l)) continue;
     const it = {
       type: 'substitute', group_id: group.id, lesson_id: l.id, date: l.lesson_date, start_time: l.start_time,
-      hours: l.hours, teacher_id: t.id, original_teacher_id: effTeacherOf(l), room_id: l.room_id || null,
+      hours: l.hours, teacher_id: t.id, original_teacher_id: C.effTeacher(l), room_id: l.room_id || null,
     };
     if (checkItem(ctx, occ, it, ctx.today).length) continue;
     const load = (C.weekHours(occ, t.id, l.lesson_date) + l.hours) / t.max_hours_week;
@@ -80,7 +78,6 @@ function trySubstitute(ctx, occ, l, group) {
   best.it.text = describe(ctx, best.it);
   return best.it;
 }
-const effTeacherOf = (l) => l.substitute_id || l.teacher_id;
 
 function freeRoom(ctx, occ, date, start, hours, preferred) {
   const order = [preferred, ...ctx.rooms.map((r) => r.id)].filter((x, i, a) => x && a.indexOf(x) === i);
@@ -93,11 +90,11 @@ function freeRoom(ctx, occ, date, start, hours, preferred) {
 }
 
 /** Ищет свободное время для занятия группы у педагога (перенос или дополнительное). */
-function findSlot(ctx, occ, { group, teacherId, hours, anchorDate, preferredStart, preferredRoom, sortMode }) {
+function findSlot(ctx, occ, { group, teacherId, hours, anchorDate, preferredStart, preferredRoom, sortMode, until }) {
   const s = ctx.settings;
-  const first = D.addDays(ctx.today, 1);
-  const last = D.addDays(first, s.search_days);
-  const stop = last < s.year_end ? last : s.year_end;
+  const tomorrow = D.addDays(ctx.today, 1);
+  const first = tomorrow > s.year_start ? tomorrow : s.year_start;
+  const stop = [D.addDays(tomorrow, s.search_days), until, s.year_end].sort()[0];
   const dates = [];
   for (let d = first; d <= stop; d = D.addDays(d, 1)) if (isWorkingDay(ctx, d)) dates.push(d);
   if (sortMode === 'near') {
@@ -141,7 +138,7 @@ function typicalHours(ctx, group) {
   return top ? Number(top[0]) : 2;
 }
 
-function addExtras(ctx, occ, group, deficit, covered, items) {
+function addExtras(ctx, occ, group, deficit, covered, items, until) {
   const main = mainTeacher(ctx, group);
   const typ = typicalHours(ctx, group);
   const s = ctx.settings;
@@ -154,7 +151,7 @@ function addExtras(ctx, occ, group, deficit, covered, items) {
     const candidates = [main, ...ctx.teachers.filter((t) => t.id !== main && ctx.admissions[t.id] && ctx.admissions[t.id].has(prog)).map((t) => t.id)].filter(Boolean);
     let slot = null;
     for (const tid of candidates) {
-      slot = findSlot(ctx, occ, { group, teacherId: tid, hours, anchorDate: ctx.today, preferredStart: pref, preferredRoom: lastLesson && lastLesson.room_id, sortMode: 'asc' });
+      slot = findSlot(ctx, occ, { group, teacherId: tid, hours, anchorDate: ctx.today, preferredStart: pref, preferredRoom: lastLesson && lastLesson.room_id, sortMode: 'asc', until });
       if (slot) break;
     }
     if (!slot) break;
@@ -183,7 +180,7 @@ function buildStrategy(ctx, baseOcc, group, forecast, affected, strategy) {
       if (method === 'reschedule') {
         const slot = findSlot(ctx, occ, {
           group, teacherId: l.teacher_id, hours: l.hours, anchorDate: l.lesson_date,
-          preferredStart: D.toMin(l.start_time), preferredRoom: l.room_id, sortMode: 'near',
+          preferredStart: D.toMin(l.start_time), preferredRoom: l.room_id, sortMode: 'near', until: forecast.until,
         });
         if (slot) {
           const it = { type: 'reschedule', ...slot, lesson_id: l.id, from_date: l.lesson_date, from_time: l.start_time };
@@ -193,7 +190,7 @@ function buildStrategy(ctx, baseOcc, group, forecast, affected, strategy) {
       }
     }
   }
-  covered = addExtras(ctx, occ, group, deficit, covered, items);
+  covered = addExtras(ctx, occ, group, deficit, covered, items, forecast.until);
   return { strategy, items, covered };
 }
 
@@ -227,7 +224,7 @@ function buildVariants(ctx, group, horizon = 'year') {
     const comp = Math.min(1, hours / forecast.deficit);
     const score = 100 * (s.w_compensation * comp - s.w_changes * Math.min(1, changes / 10) - s.w_extra * Math.min(1, extraHours / 12)) / wsum;
     variants.push({
-      kind: st.title, strategy: st.id, hours, deficit: forecast.deficit, changes, extra_hours: extraHours,
+      kind: st.title, strategy: st.id, hours, deficit: forecast.deficit, until: forecast.until, changes, extra_hours: extraHours,
       covers_all: hours >= forecast.deficit, score: Math.round(score * 10) / 10, items: v.items,
     });
   }
@@ -242,9 +239,27 @@ function applyVariant(db, ctx, group, variant) {
   const mv = db.prepare("UPDATE lessons SET status = 'moved' WHERE id = ?");
   const ins = db.prepare(`INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status, is_compensation)
     VALUES (?, ?, ?, ?, ?, ?, 'planned', 1)`);
+  const source = db.prepare('SELECT * FROM lessons WHERE id = ?');
+  const horizonEnd = C.horizonDate(ctx.settings, variant.horizon || 'year', ctx.today);
+  const until = [variant.until || variant.forecast?.until || horizonEnd, horizonEnd].sort()[0];
   const run = db.transaction(() => {
     for (const it of variant.items) {
       const probs = checkItem(ctx, occ, it, ctx.today);
+      if (it.group_id !== group.id) probs.push('группа изменилась');
+      if (it.date > until) probs.push('дата за пределами периода прогноза');
+      if (it.type === 'substitute' || it.type === 'reschedule') {
+        const original = source.get(it.lesson_id);
+        const substitution = it.type === 'substitute';
+        const date = substitution ? it.date : it.from_date;
+        const time = substitution ? it.start_time : it.from_time;
+        if (!original || original.status !== 'planned' || original.group_id !== group.id ||
+            original.lesson_date !== date || original.start_time !== time || original.hours !== it.hours ||
+            !C.lostReason(ctx, original) ||
+            (substitution && ((original.room_id || null) !== (it.room_id || null) ||
+              C.effTeacher(original) !== it.original_teacher_id))) {
+          probs.push('исходное занятие изменено или больше не выпадает');
+        }
+      }
       if (probs.length) {
         const e = new Error(`Расписание изменилось, вариант больше не подходит (${it.text}: ${probs.join(', ')}). Пересчитайте рекомендации.`);
         e.status = 409; throw e;

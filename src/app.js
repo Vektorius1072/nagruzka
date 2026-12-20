@@ -159,14 +159,19 @@ function createApp(db, options = {}) {
     const upd = db.prepare('INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)');
     db.transaction(() => {
       for (const [k, v] of Object.entries(b)) {
-        if (rules[k]) { const n = Number(v); if (!Number.isFinite(n) || !rules[k](n)) throw bad(`Недопустимое значение параметра ${k}`); upd.run(k, String(n)); }
+        if (Object.hasOwn(rules, k)) { const n = Number(v); if (!Number.isFinite(n) || !rules[k](n)) throw bad(`Недопустимое значение параметра ${k}`); upd.run(k, String(n)); }
         else if (['year_start', 'year_end', 'half_end'].includes(k)) upd.run(k, date(v, k));
         else if (['day_start', 'day_end'].includes(k)) upd.run(k, time(v, k));
         else if (k === 'working_days') {
           const list = String(v).split(',').map(Number);
-          if (!list.length || list.some((x) => !(x >= 1 && x <= 7))) throw bad('Рабочие дни: числа от 1 до 7 через запятую');
+          if (!list.length || list.some((x) => !Number.isInteger(x) || x < 1 || x > 7)) throw bad('Рабочие дни: числа от 1 до 7 через запятую');
           upd.run(k, list.join(','));
         }
+      }
+      const settings = C.loadSettings(db);
+      if (settings.day_start >= settings.day_end) throw bad('Начало рабочего дня должно быть раньше окончания');
+      if (settings.year_start > settings.half_end || settings.half_end > settings.year_end) {
+        throw bad('Конец первого полугодия должен быть в пределах учебного года');
       }
     })();
     return { ok: true };
@@ -199,7 +204,7 @@ function createApp(db, options = {}) {
     return rows.slice(0, 1000).map((l) => lessonView(c, l));
   }));
 
-  function validateLesson(c, b, ignoreId) {
+  function validateLesson(c, b, ignoreId, previous = null) {
     const l = {
       group_id: int(b.group_id, 'Группа'), teacher_id: int(b.teacher_id, 'Педагог'),
       room_id: b.room_id ? int(b.room_id, 'Кабинет') : null, lesson_date: date(b.lesson_date, 'Дата'),
@@ -208,21 +213,25 @@ function createApp(db, options = {}) {
     };
     if (l.hours < 1 || l.hours > 4) throw bad('Продолжительность: от 1 до 4 академических часов');
     if (!c.groupById[l.group_id]) throw bad('Группа не найдена');
-    if (!c.teacherById[l.teacher_id]) throw bad('Педагог не найден');
+    l.substitute_id = previous?.teacher_id === l.teacher_id ? previous.substitute_id : null;
+    const effectiveTeacher = C.effTeacher(l);
+    if (!c.teacherById[l.teacher_id] || !c.teacherById[effectiveTeacher]) throw bad('Педагог не найден');
     if (l.room_id && !c.roomById[l.room_id]) throw bad('Кабинет не найден');
-    if (!(c.admissions[l.teacher_id] && c.admissions[l.teacher_id].has(c.groupById[l.group_id].program_id))) throw bad('Педагог не допущен к программе этой группы');
+    if (!c.admissions[effectiveTeacher]?.has(c.groupById[l.group_id].program_id)) throw bad('Педагог не допущен к программе этой группы');
     const s = c.settings;
     const st = D.toMin(l.start_time);
     if (st < D.toMin(s.day_start) || st + D.lessonMinutes(l.hours) > D.toMin(s.day_end)) throw bad(`Занятие должно проходить в интервале ${s.day_start}–${s.day_end}`);
     const occ = C.buildOccupancy(c, D.addDays(l.lesson_date, -1));
-    const probs = C.conflictsFor(c, occ, { date: l.lesson_date, start: st, hours: l.hours, teacher: l.teacher_id, group: l.group_id, room: l.room_id }, ignoreId);
-    if (C.isAbsent(c, l.teacher_id, l.lesson_date)) probs.push('педагог отсутствует в этот день');
-    if (c.holidays.has(l.lesson_date)) probs.push('нерабочий день по календарю');
+    const probs = C.conflictsFor(c, occ, { date: l.lesson_date, start: st, hours: l.hours, teacher: effectiveTeacher, group: l.group_id, room: l.room_id }, ignoreId);
+    if (C.isAbsent(c, effectiveTeacher, l.lesson_date)) probs.push('педагог отсутствует в этот день');
+    if (c.holidays.has(l.lesson_date) || !s.working_days.includes(D.isoWeekday(l.lesson_date))) {
+      probs.push('нерабочий день по календарю');
+    }
     if (probs.length) throw new HttpError(409, `Конфликт расписания: ${[...new Set(probs)].join('; ')}`);
     return l;
   }
   api.post('/lessons', admin, wrap((req) => {
-    const l = validateLesson(ctx(), req.body || {}, null);
+    const { substitute_id, ...l } = validateLesson(ctx(), req.body || {}, null);
     const r = db.prepare(`INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status, is_compensation)
       VALUES (@group_id, @teacher_id, @room_id, @lesson_date, @start_time, @hours, 'planned', @is_compensation)`).run(l);
     return { id: Number(r.lastInsertRowid) };
@@ -231,9 +240,10 @@ function createApp(db, options = {}) {
     const id = int(req.params.id, 'id');
     const old = db.prepare('SELECT * FROM lessons WHERE id = ?').get(id);
     if (!old) throw new HttpError(404, 'Занятие не найдено');
-    const l = validateLesson(ctx(), { ...old, ...(req.body || {}) }, id);
+    if (old.status === 'moved') throw new HttpError(409, 'Перенесённое занятие нельзя редактировать');
+    const l = validateLesson(ctx(), { ...old, ...(req.body || {}) }, id, old);
     db.prepare(`UPDATE lessons SET group_id=@group_id, teacher_id=@teacher_id, room_id=@room_id, lesson_date=@lesson_date,
-      start_time=@start_time, hours=@hours WHERE id=@id`).run({ ...l, id });
+      start_time=@start_time, hours=@hours, substitute_id=@substitute_id, is_compensation=@is_compensation WHERE id=@id`).run({ ...l, id });
     return { ok: true };
   }));
   api.delete('/lessons/:id', admin, wrap((req) => { db.prepare('DELETE FROM lessons WHERE id = ?').run(int(req.params.id, 'id')); return { ok: true }; }));
@@ -247,6 +257,7 @@ function createApp(db, options = {}) {
     if (u.role === 'teacher' && C.effTeacher(l) !== u.teacher_id) throw new HttpError(403, 'Можно отмечать только свои занятия');
     if (l.status === 'moved') throw bad('Занятие перенесено — отметить нельзя');
     if (status === 'done' && l.lesson_date > today()) throw bad('Нельзя отметить проведённым занятие, которое ещё не наступило');
+    if (status === 'planned' && l.status !== 'planned') validateLesson(ctx(), l, id, l);
     db.prepare('UPDATE lessons SET status = ? WHERE id = ?').run(status, id);
     return { ok: true };
   }));
@@ -265,7 +276,9 @@ function createApp(db, options = {}) {
     const start = time(b.start_time, 'Время начала');
     const roomId = b.room_id ? int(b.room_id, 'Кабинет') : null;
     const program = c.programById[group.program_id];
-    let planned = (c.lessonsByGroup[groupId] || []).filter((l) => !l.is_compensation && l.status !== 'moved').reduce((a, l) => a + l.hours, 0);
+    // Перенесённое исходное занятие уже входит в план; компенсирующая запись
+    // не должна ни добавлять к плану часы, ни открывать место для повторной генерации.
+    let planned = (c.lessonsByGroup[groupId] || []).filter((l) => !l.is_compensation).reduce((a, l) => a + l.hours, 0);
     const created = [], skipped = [];
     const ins = db.prepare(`INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status, is_compensation)
       VALUES (?, ?, ?, ?, ?, ?, 'planned', 0)`);
