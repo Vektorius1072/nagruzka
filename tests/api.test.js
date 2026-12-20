@@ -204,3 +204,56 @@ describe('согласованность расписания', () => {
     expect(r.body.plan_reached).toBe(true);
   });
 });
+
+describe('предпросмотр рекомендации', () => {
+  async function getSavedRecommendation(app, db, ids) {
+    const { agent } = await login(app, 'admin', 'admin123');
+    await agent.post('/api/recommendations/calc').send({ group_id: ids.g, horizon: 'year' }).expect(200);
+    const list = (await agent.get('/api/recommendations').expect(200)).body;
+    const rec = list.find((item) => item.details.items.some((x) => x.type === 'substitute'));
+    expect(rec).toBeDefined();
+    return { agent, rec };
+  }
+
+  test('предпросмотр ничего не записывает, показывает последствия и совпадает с применением', async () => {
+    const { app, db, ids } = setup();
+    const { agent, rec } = await getSavedRecommendation(app, db, ids);
+    const before = db.prepare('SELECT * FROM lessons ORDER BY id').all();
+    const url = '/api/recommendations/' + rec.id;
+    const preview = (await agent.get(url + '/preview').expect(200)).body;
+    expect(preview.before.deficit).toBe(24);
+    expect(preview.covered_hours).toBe(preview.before.deficit - preview.after.deficit);
+    expect(preview.after.deficit).toBeLessThan(24);
+    expect(preview.changes.some((x) => x.before && x.after.teacher_name !== x.before.teacher_name)).toBe(true);
+    expect(preview.teacher_weeks.some((x) => x.delta > 0 && x.after <= x.max_hours)).toBe(true);
+    expect(db.prepare('SELECT * FROM lessons ORDER BY id').all()).toEqual(before);
+    expect(db.prepare('SELECT status FROM recommendations WHERE id=?').get(rec.id).status).toBe('new');
+    const result = await agent.post(url + '/accept').send({ preview_version: preview.version }).expect(200);
+    expect(result.body.forecast).toEqual(preview.after);
+  });
+
+  test('изменённая нагрузка требует заново посмотреть последствия', async () => {
+    const { app, db, ids } = setup();
+    const { agent, rec } = await getSavedRecommendation(app, db, ids);
+    const url = '/api/recommendations/' + rec.id;
+    const preview = (await agent.get(url + '/preview').expect(200)).body;
+    const teacher = preview.teacher_weeks[0];
+    db.prepare('UPDATE teachers SET max_hours_week = max_hours_week + 1 WHERE id = ?').run(teacher.teacher_id);
+    const before = db.prepare('SELECT * FROM lessons ORDER BY id').all();
+    await agent.post(url + '/accept').send({ preview_version: preview.version }).expect(409);
+    expect(db.prepare('SELECT * FROM lessons ORDER BY id').all()).toEqual(before);
+    const updated = (await agent.get(url + '/preview').expect(200)).body;
+    expect(updated.version).not.toBe(preview.version);
+  });
+
+  test('устаревший вариант не обещает компенсацию, а преподавателю предпросмотр недоступен', async () => {
+    const { app, db, ids } = setup();
+    const { agent, rec } = await getSavedRecommendation(app, db, ids);
+    const path = '/api/recommendations/' + rec.id + '/preview';
+    const teacher = (await login(app, 'petrov', 'teacher123')).agent;
+    await teacher.get(path).expect(403);
+    db.prepare('DELETE FROM absences').run();
+    await agent.get(path).expect(409);
+    expect(db.prepare('SELECT status FROM recommendations WHERE id=?').get(rec.id).status).toBe('new');
+  });
+});

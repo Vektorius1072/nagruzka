@@ -232,47 +232,114 @@ function buildVariants(ctx, group, horizon = 'year') {
   return { forecast, variants };
 }
 
-/** Применяет вариант к расписанию (в транзакции). Бросает ошибку, если расписание уже изменилось. */
-function applyVariant(db, ctx, group, variant) {
+
+function stale(message) {
+  const err = new Error('Расписание изменилось, вариант больше не подходит (' + message + '). Пересчитайте рекомендации.');
+  err.status = 409;
+  return err;
+}
+
+/** Pure schedule simulation. Both preview and apply use precisely these checks. */
+function planVariant(ctx, group, variant) {
+  const horizon = variant.horizon || 'year';
+  const before = C.forecastGroup(ctx, group, horizon);
+  if (before.deficit <= 0) throw stale('дефицит уже устранён');
+  if (!Array.isArray(variant.items) || !variant.items.length) throw stale('нет изменений');
   const occ = C.buildOccupancy(ctx, D.addDays(ctx.today, -7));
-  const upd = db.prepare('UPDATE lessons SET substitute_id = ? WHERE id = ?');
-  const mv = db.prepare("UPDATE lessons SET status = 'moved' WHERE id = ?");
-  const ins = db.prepare(`INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status, is_compensation)
-    VALUES (?, ?, ?, ?, ?, ?, 'planned', 1)`);
-  const source = db.prepare('SELECT * FROM lessons WHERE id = ?');
-  const horizonEnd = C.horizonDate(ctx.settings, variant.horizon || 'year', ctx.today);
-  const until = [variant.until || variant.forecast?.until || horizonEnd, horizonEnd].sort()[0];
-  const run = db.transaction(() => {
-    for (const it of variant.items) {
-      const probs = checkItem(ctx, occ, it, ctx.today);
-      if (it.group_id !== group.id) probs.push('группа изменилась');
-      if (it.date > until) probs.push('дата за пределами периода прогноза');
-      if (it.type === 'substitute' || it.type === 'reschedule') {
-        const original = source.get(it.lesson_id);
-        const substitution = it.type === 'substitute';
-        const date = substitution ? it.date : it.from_date;
-        const time = substitution ? it.start_time : it.from_time;
-        if (!original || original.status !== 'planned' || original.group_id !== group.id ||
-            original.lesson_date !== date || original.start_time !== time || original.hours !== it.hours ||
-            !C.lostReason(ctx, original) ||
-            (substitution && ((original.room_id || null) !== (it.room_id || null) ||
-              C.effTeacher(original) !== it.original_teacher_id))) {
-          probs.push('исходное занятие изменено или больше не выпадает');
-        }
+  const until = [variant.until || variant.forecast?.until || before.until, before.until].sort()[0];
+  const originals = new Map(ctx.lessons.map((lesson) => [lesson.id, lesson]));
+  const updated = new Map();
+  const added = [];
+  const changes = [];
+  for (const it of variant.items) {
+    if (!['substitute', 'reschedule', 'extra'].includes(it.type)) throw stale('неизвестный тип изменения');
+    if (!D.isDate(it.date) || !D.isTime(it.start_time) || !Number.isInteger(it.hours) || it.hours <= 0) {
+      throw stale('некорректная дата, время или длительность');
+    }
+    const probs = checkItem(ctx, occ, it, ctx.today);
+    if (it.group_id !== group.id) probs.push('группа изменилась');
+    if (it.date > until) probs.push('дата за пределами периода прогноза');
+    const original = it.type === 'extra' ? null : originals.get(it.lesson_id);
+    const substitution = it.type === 'substitute';
+    if (it.type !== 'extra') {
+      const date = substitution ? it.date : it.from_date;
+      const time = substitution ? it.start_time : it.from_time;
+      if (!original || updated.has(it.lesson_id) || original.status !== 'planned' || original.group_id !== group.id ||
+          original.lesson_date !== date || original.start_time !== time || original.hours !== it.hours ||
+          !C.lostReason(ctx, original) ||
+          (substitution && ((original.room_id || null) !== (it.room_id || null) ||
+            C.effTeacher(original) !== it.original_teacher_id))) {
+        probs.push('исходное занятие изменено или больше не выпадает');
       }
-      if (probs.length) {
-        const e = new Error(`Расписание изменилось, вариант больше не подходит (${it.text}: ${probs.join(', ')}). Пересчитайте рекомендации.`);
-        e.status = 409; throw e;
-      }
-      commit(ctx, occ, it);
+    }
+    if (probs.length) throw stale([it.text, probs.join(', ')].filter(Boolean).join(': '));
+    commit(ctx, occ, it);
+    let next;
+    if (substitution) {
+      next = { ...original, substitute_id: it.teacher_id };
+      updated.set(original.id, next);
+    } else {
+      if (original) updated.set(original.id, { ...original, status: 'moved' });
+      next = {
+        id: -(added.length + 1), group_id: it.group_id, teacher_id: it.teacher_id,
+        substitute_id: null, room_id: it.room_id, lesson_date: it.date,
+        start_time: it.start_time, hours: it.hours, status: 'planned', is_compensation: 1,
+      };
+      added.push(next);
+    }
+    changes.push({ item: it, original, next });
+  }
+  const lessons = ctx.lessons.map((lesson) => updated.get(lesson.id) || lesson).concat(added);
+  const lessonsByGroup = {};
+  for (const lesson of lessons) (lessonsByGroup[lesson.group_id] ||= []).push(lesson);
+  return { before, context: { ...ctx, lessons, lessonsByGroup }, changes };
+}
+
+function previewVariant(ctx, group, variant) {
+  const plan = planVariant(ctx, group, variant);
+  const after = C.forecastGroup(plan.context, group, variant.horizon || 'year');
+  const touched = new Map();
+  function view(lesson) {
+    if (!lesson) return null;
+    const id = C.effTeacher(lesson), monday = D.mondayOf(lesson.lesson_date);
+    if (ctx.teacherById[id]) touched.set(id + ':' + monday, { id, monday });
+    return {
+      date: lesson.lesson_date, start_time: lesson.start_time, hours: lesson.hours,
+      teacher_name: teacherName(ctx, id), room_name: ctx.roomById[lesson.room_id]?.name || null,
+    };
+  }
+  const changes = plan.changes.map(({ item, original, next }) => ({
+    type: item.type, label: KIND_RU[item.type], before: view(original), after: view(next),
+  }));
+  const teacherWeeks = [...touched.values()].map(({ id, monday }) => {
+    const teacher = ctx.teacherById[id];
+    const before = C.teacherWeekLoad(ctx, teacher, monday).hours;
+    const after = C.teacherWeekLoad(plan.context, teacher, monday).hours;
+    return {
+      teacher_id: id, teacher_name: teacher.full_name, week_start: monday,
+      before, after, delta: after - before, max_hours: teacher.max_hours_week,
+    };
+  }).filter((row) => row.delta !== 0).sort((a, b) => a.week_start.localeCompare(b.week_start) || a.teacher_id - b.teacher_id);
+  return {
+    before: plan.before, after, covered_hours: Math.max(0, plan.before.deficit - after.deficit),
+    changes, teacher_weeks: teacherWeeks,
+  };
+}
+
+function applyVariant(db, ctx, group, variant) {
+  db.transaction(() => {
+    const plan = planVariant(ctx, group, variant);
+    const upd = db.prepare('UPDATE lessons SET substitute_id = ? WHERE id = ?');
+    const mv = db.prepare("UPDATE lessons SET status = 'moved' WHERE id = ?");
+    const ins = db.prepare("INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status, is_compensation) VALUES (?, ?, ?, ?, ?, ?, 'planned', 1)");
+    for (const { item: it } of plan.changes) {
       if (it.type === 'substitute') upd.run(it.teacher_id, it.lesson_id);
       else {
         if (it.type === 'reschedule') mv.run(it.lesson_id);
         ins.run(it.group_id, it.teacher_id, it.room_id, it.date, it.start_time, it.hours);
       }
     }
-  });
-  run();
+  })();
 }
 
-module.exports = { buildVariants, applyVariant, checkItem, KIND_RU, STRATEGIES };
+module.exports = { buildVariants, applyVariant, previewVariant, checkItem, KIND_RU, STRATEGIES };

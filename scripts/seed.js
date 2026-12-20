@@ -2,26 +2,36 @@
 /**
  * Демонстрационные данные: педагоги, программы, группы, расписание на учебный год,
  * несколько отмен и отсутствий, чтобы на панели сразу были риски и рекомендации.
- * Запуск: npm run seed   (с флагом --reset база создаётся заново)
+ * Запуск: npm run seed -- --demo.
  */
-const fs = require('fs');
-const path = require('path');
 const bcrypt = require('bcryptjs');
 const { openDb } = require('../src/db');
+const { databaseFile } = require('../src/runtime-paths');
+const { DEMO_ADMIN_PASSWORD, DEMO_TEACHER_PASSWORD } = require('../src/admin');
 const D = require('../src/logic/dates');
 
-const file = process.env.DB_FILE || path.join(__dirname, '..', 'data', 'nagruzka.db');
-if (process.argv.includes('--reset')) for (const f of [file, file + '-wal', file + '-shm']) if (fs.existsSync(f)) fs.unlinkSync(f);
+let file;
+try {
+  if (!process.argv.includes('--demo') || process.argv.includes('--reset')) {
+    throw new Error('Запустите npm run seed -- --demo. Автоматический сброс существующей базы отключён.');
+  }
+  file = databaseFile({ demo: true });
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+process.umask(0o077);
 const db = openDb(file);
 if (db.prepare('SELECT COUNT(*) AS n FROM teachers').get().n) {
-  console.log('В базе уже есть данные. Запустите «npm run seed -- --reset», чтобы создать её заново.');
+  console.log('В демобазе уже есть данные. Ничего не изменено.');
+  db.close();
   process.exit(0);
 }
 const today = D.todayISO();
 const S = Object.fromEntries(db.prepare('SELECT key, value FROM settings').all().map((r) => [r.key, r.value]));
 
 const tx = db.transaction(() => {
-  db.prepare("INSERT OR IGNORE INTO users(login, password_hash, role) VALUES ('admin', ?, 'admin')").run(bcrypt.hashSync('admin123', 10));
+  db.prepare("INSERT OR IGNORE INTO users(login, password_hash, role) VALUES ('admin', ?, 'admin')").run(bcrypt.hashSync(DEMO_ADMIN_PASSWORD, 10));
 
   const prog = {};
   for (const [key, name, hours] of [['py', 'Основы программирования на Python', 144], ['rb', 'Робототехника', 144], ['web', 'Веб-дизайн', 108], ['3d', '3D-моделирование', 72]]) {
@@ -39,7 +49,7 @@ const tx = db.transaction(() => {
   for (const [name, q, max, progs, login] of teachers) {
     const id = db.prepare('INSERT INTO teachers(full_name, qualification, max_hours_week) VALUES (?, ?, ?)').run(name, q, max).lastInsertRowid;
     for (const p of progs) db.prepare('INSERT INTO teacher_programs(teacher_id, program_id) VALUES (?, ?)').run(id, prog[p]);
-    db.prepare("INSERT INTO users(login, password_hash, role, teacher_id) VALUES (?, ?, 'teacher', ?)").run(login, bcrypt.hashSync('teacher123', 10), id);
+    db.prepare("INSERT INTO users(login, password_hash, role, teacher_id) VALUES (?, ?, 'teacher', ?)").run(login, bcrypt.hashSync(DEMO_TEACHER_PASSWORD, 10), id);
     T.push(Number(id));
   }
   const R = ['Кабинет 101', 'Кабинет 102', 'Кабинет 103', 'Лаборатория'].map((n) => Number(db.prepare('INSERT INTO rooms(name) VALUES (?)').run(n).lastInsertRowid));
@@ -82,5 +92,5 @@ const tx = db.transaction(() => {
 });
 tx();
 console.log('Демонстрационные данные созданы.');
-console.log('Администратор: admin / admin123');
-console.log('Педагоги: ivanova, petrov, sidorova, kuznetsov, morozova, volkov / teacher123');
+console.log('Запуск: npm run start:demo. Демонстрационные учётные записи описаны в README.');
+db.close();

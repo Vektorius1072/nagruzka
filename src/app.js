@@ -378,19 +378,36 @@ function createApp(db, options = {}) {
     })();
     return { groups: groupsWith, variants };
   }));
-  api.post('/recommendations/:id/accept', admin, wrap((req) => {
+  function findRecommendation(req) {
     const id = int(req.params.id, 'id');
     const rec = db.prepare('SELECT * FROM recommendations WHERE id = ?').get(id);
     if (!rec || rec.status !== 'new') throw new HttpError(404, 'Рекомендация не найдена или уже обработана');
     const c = ctx();
     const group = c.groupById[rec.group_id];
-    const variant = JSON.parse(rec.details);
+    if (!group) throw new HttpError(409, 'Группа больше не найдена. Пересчитайте рекомендации.');
+    return { id, rec, c, group, variant: JSON.parse(rec.details) };
+  }
+  function recommendationPreview({ id, c, group, variant }) {
+    const result = O.previewVariant(c, group, variant);
+    const version = crypto.createHash('sha256').update(JSON.stringify([id, result])).digest('hex');
+    return { ...result, version };
+  }
+  api.get('/recommendations/:id/preview', admin, wrap((req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return db.transaction(() => recommendationPreview(findRecommendation(req)))();
+  }));
+  api.post('/recommendations/:id/accept', admin, wrap((req) => db.transaction(() => {
+    const found = findRecommendation(req);
+    const { id, rec, c, group, variant } = found;
+    const version = req.body?.preview_version;
+    if (version !== undefined && version !== recommendationPreview(found).version) {
+      throw new HttpError(409, 'Последствия изменились. Откройте предпросмотр заново.');
+    }
     O.applyVariant(db, c, group, variant);
     db.prepare("UPDATE recommendations SET status = 'accepted' WHERE id = ?").run(id);
     db.prepare("UPDATE recommendations SET status = 'obsolete' WHERE group_id = ? AND status = 'new'").run(rec.group_id);
-    const after = C.forecastGroup(ctx(), group, variant.horizon || 'year');
-    return { ok: true, forecast: after };
-  }));
+    return { ok: true, forecast: C.forecastGroup(ctx(), group, variant.horizon || 'year') };
+  }).immediate()));
   api.post('/recommendations/:id/reject', admin, wrap((req) => {
     const r = db.prepare("UPDATE recommendations SET status = 'rejected' WHERE id = ? AND status = 'new'").run(int(req.params.id, 'id'));
     if (!r.changes) throw new HttpError(404, 'Рекомендация не найдена');
