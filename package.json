@@ -6,7 +6,10 @@
   "scripts": {
     "start": "node server.js",
     "seed": "node scripts/seed.js",
-    "test": "jest --runInBand --forceExit"
+    "test": "jest --runInBand",
+    "start:demo": "node server.js --demo",
+    "password:reset": "node scripts/admin-reset.js",
+    "db": "node scripts/db-snapshot.js"
   },
   "license": "MIT",
   "dependencies": {

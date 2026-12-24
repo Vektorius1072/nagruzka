@@ -451,6 +451,57 @@ VIEWS.absences = async () => {
 };
 
 /* ---------- рекомендации ---------- */
+async function openRecommendationPreview(id) {
+  const dlg = $('#dlg');
+  const data = await api('/recommendations/' + id + '/preview');
+  if (route() !== 'recs' || state.user?.role !== 'admin' || dlg.open) return;
+  const line = (l) => l ? esc(`${ru(l.date)} в ${l.start_time} · ${l.teacher_name} · ${l.hours} ч.${l.room_name ? ` · ${l.room_name}` : ''}`) : 'Не было занятия';
+  const hours = (n) => esc(fmtNum(n));
+  dlg.classList.add('recommendation-preview');
+  dlg.setAttribute('aria-labelledby', 'previewTitle');
+  dlg.addEventListener('close', () => {
+    dlg.classList.remove('recommendation-preview');
+    dlg.removeAttribute('aria-labelledby');
+  }, { once: true });
+  dlg.innerHTML = `<form method="dialog">
+    <div class="dlg-body">
+      <h2 id="previewTitle">Что изменится: ${esc(data.before.group_name)}</h2>
+      <p class="muted">До ${esc(ru(data.after.until))} · цель ${hours(data.after.target)} ч. Расписание ещё не изменено.</p>
+      <div class="preview-metrics">
+        <div class="kpi"><small>Прогноз выполнения</small><b>${hours(data.before.expected)} → ${hours(data.after.expected)} ч.</b></div>
+        <div class="kpi"><small>Будет закрыто</small><b>${hours(data.covered_hours)} ч.</b></div>
+        <div class="kpi"><small>Остаток дефицита</small><b>${hours(data.before.deficit)} → ${hours(data.after.deficit)} ч.</b></div>
+      </div>
+      <h3>Занятия: было → станет</h3>
+      <ul class="preview-changes">${data.changes.map((item) => `<li>
+        <strong>${esc(item.label)}</strong><span>Было: ${line(item.before)}</span><span>Станет: ${line(item.after)}</span>
+      </li>`).join('')}</ul>
+      <h3>Нагрузка педагогов по неделям</h3>
+      ${data.teacher_weeks.length ? `<div class="preview-table" tabindex="0" role="region" aria-label="Изменения недельной нагрузки"><table>
+        <thead><tr><th>Педагог</th><th>Неделя с</th><th>Было → станет</th><th>Лимит</th></tr></thead>
+        <tbody>${data.teacher_weeks.map((row) => `<tr><td>${esc(row.teacher_name)}</td><td>${esc(ru(row.week_start))}</td>
+          <td>${hours(row.before)} → ${hours(row.after)} ч. (${row.delta > 0 ? '+' : ''}${hours(row.delta)})</td><td>${hours(row.max_hours)} ч.</td></tr>`).join('')}</tbody>
+      </table></div>` : '<p class="muted">Суммарная нагрузка педагогов по неделям не изменится.</p>'}
+      <p class="err" id="previewError" role="alert"></p>
+    </div>
+    <div class="dlg-foot"><button type="button" id="previewCancel" autofocus>Закрыть</button><button type="submit" class="primary" id="previewAccept">Применить к расписанию</button></div>
+  </form>`;
+  $('#previewCancel', dlg).onclick = () => dlg.close();
+  $('form', dlg).onsubmit = async (event) => {
+    event.preventDefault();
+    $('#previewAccept', dlg).disabled = true;
+    try {
+      const result = await api('/recommendations/' + id + '/accept', { method: 'POST', body: { preview_version: data.version } });
+      dlg.close();
+      toast(`Расписание скорректировано. Прогноз группы: ${fmtNum(result.forecast.percent_forecast)} %`);
+      render();
+    } catch (error) {
+      $('#previewError', dlg).textContent = error.message;
+    }
+  };
+  dlg.showModal();
+}
+
 VIEWS.recs = async () => {
   const recs = await api('/recommendations');
   const byGroup = {};
@@ -462,14 +513,18 @@ VIEWS.recs = async () => {
         <p>Прогноз ${HZ[f.horizon]}: <b>${fmtNum(f.percent_forecast)} %</b> (${f.expected} из ${f.target} ч.), дефицит <b>${f.deficit} ч.</b></p>
         ${list.map((r, i) => { const v = r.details; return `<div class="variant ${i === 0 ? 'best' : ''}"><div class="head" style="margin:0"><div><b>${i === 0 ? '★ ' : ''}${esc(r.kind)}</b>
           <span class="muted small"> · компенсирует ${r.hours} из ${v.deficit} ч. · изменений расписания: ${v.changes} · дополнительных часов: ${v.extra_hours} · оценка ${fmtNum(r.score)}</span> ${v.covers_all ? chip('ok', 'покрывает весь дефицит') : chip('warn', 'покрывает частично')}</div>
-          <div class="bar-actions"><button class="primary sm" data-acc="${r.id}">Принять</button><button class="sm" data-rej="${r.id}">Отклонить</button></div></div>
+          <div class="bar-actions"><button class="primary sm" data-preview="${r.id}">Предпросмотр</button><button class="sm" data-rej="${r.id}">Отклонить</button></div></div>
           <ul>${v.items.map((it) => `<li>${esc(it.text)}</li>`).join('')}</ul></div>`; }).join('')}</div>`;
     }).join('') : '<div class="card"><p class="muted">Нет активных рекомендаций. Нажмите «Пересчитать рекомендации», чтобы система проверила группы с риском невыполнения программы.</p></div>');
   $('#hz').onchange = (e) => { state.hz = e.target.value; };
   $('#calc').onclick = () => run(async () => { const r = await api('/recommendations/calc', { method: 'POST', body: { horizon: state.hz } }); toast(r.variants ? `Подготовлено вариантов: ${r.variants} (групп: ${r.groups})` : 'Групп с риском не найдено'); render(); });
   $('#view').onclick = (ev) => {
     const b = ev.target.closest('button'); if (!b) return;
-    if (b.dataset.acc) confirmDo('Применить вариант к расписанию? Участники получат уведомления.', async () => { const r = await api(`/recommendations/${b.dataset.acc}/accept`, { method: 'POST', body: {} }); toast(`Расписание скорректировано. Прогноз группы: ${fmtNum(r.forecast.percent_forecast)} %`); render(); });
+    if (b.dataset.preview) run(async () => {
+      b.disabled = true;
+      try { await openRecommendationPreview(b.dataset.preview); }
+      finally { b.disabled = false; }
+    });
     if (b.dataset.rej) run(async () => { await api(`/recommendations/${b.dataset.rej}/reject`, { method: 'POST', body: {} }); render(); });
   };
 };

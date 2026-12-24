@@ -109,3 +109,55 @@ describe('оптимизация', () => {
     expect(() => O.applyVariant(db, ctx, ctx.groupById[ids.g], v)).toThrow(/Расписание изменилось/);
   });
 });
+
+describe('границы календаря', () => {
+  test('некорректная дата отвергается без исключения', () => {
+    expect(D.isDate('2026-99-99')).toBe(false);
+    expect(D.isDate('2027-02-29')).toBe(false);
+    expect(D.isDate('2028-02-29')).toBe(true);
+  });
+
+  test('варианты за месяц не считают занятия следующего месяца', () => {
+    const { db, ids } = makeWorld();
+    db.prepare('DELETE FROM lessons').run();
+    const day = '2027-03-31';
+    db.prepare('INSERT INTO calendar_days(day, title) VALUES (?, ?)').run(day, 'Нерабочий день');
+    db.prepare("INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status) VALUES (?, ?, ?, ?, '15:00', 2, 'planned')").run(ids.g, ids.t1, ids.r1, day);
+    const ctx = C.buildContext(db, day);
+    const res = O.buildVariants(ctx, ctx.groupById[ids.g], 'month');
+    expect(res.forecast.deficit).toBe(2);
+    expect(res.variants).toEqual([]);
+  });
+
+  test('нельзя назначить допзанятие педагогу без допуска', () => {
+    const { db, today, ids } = makeWorld();
+    db.prepare('DELETE FROM teacher_programs').run();
+    const ctx = C.buildContext(db, today);
+    expect(O.buildVariants(ctx, ctx.groupById[ids.g]).variants).toEqual([]);
+  });
+
+  test('замена не занимает уже используемый кабинет', () => {
+    const { db, today, ids } = makeWorld();
+    const g2 = db.prepare("INSERT INTO groups(name, program_id) VALUES ('Python-2', ?)").run(ids.prog).lastInsertRowid;
+    db.prepare("INSERT INTO lessons(group_id, teacher_id, room_id, lesson_date, start_time, hours, status) VALUES (?, ?, ?, ?, '15:00', 2, 'planned')").run(g2, ids.t3, ids.r1, today);
+    const ctx = C.buildContext(db, today);
+    const source = ctx.lessons.find((l) => l.group_id === ids.g && l.lesson_date === today);
+    const problems = O.checkItem(ctx, C.buildOccupancy(ctx, today), {
+      type: 'substitute', lesson_id: source.id, date: today, start_time: '15:00',
+      teacher_id: ids.t2, group_id: ids.g, room_id: ids.r1, hours: 2,
+    }, today);
+    expect(problems).toContain('кабинет занят');
+  });
+
+  test('устаревший перенос не меняет уже проведённое занятие и не добавляет новое', () => {
+    const { db, today, ids } = makeWorld();
+    let ctx = C.buildContext(db, today);
+    const variant = O.buildVariants(ctx, ctx.groupById[ids.g]).variants.find((v) => v.items.some((i) => i.type === 'reschedule'));
+    const item = variant.items.find((i) => i.type === 'reschedule');
+    db.prepare("UPDATE lessons SET status = 'done' WHERE id = ?").run(item.lesson_id);
+    const before = db.prepare('SELECT * FROM lessons ORDER BY id').all();
+    ctx = C.buildContext(db, today);
+    expect(() => O.applyVariant(db, ctx, ctx.groupById[ids.g], variant)).toThrow(/Расписание изменилось/);
+    expect(db.prepare('SELECT * FROM lessons ORDER BY id').all()).toEqual(before);
+  });
+});
